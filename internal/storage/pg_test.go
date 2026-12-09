@@ -170,3 +170,64 @@ func TestPostgresPlayStatsServerUpgrade(t *testing.T) {
 		t.Fatalf("play_stats rows = %d, want 3 (old '' + A + B)", count)
 	}
 }
+
+func TestPostgresListNodesSnapshotNonCCollation(t *testing.T) {
+	dsn := postgresTestDSN(t)
+	ctx := context.Background()
+	store, err := NewWithDatabaseURL("", dsn)
+	if err != nil {
+		t.Fatalf("NewWithDatabaseURL() error = %v", err)
+	}
+	defer func() {
+		dropPostgresTestTables(t, store)
+		_ = store.Close()
+	}()
+
+	// Force a punctuation-ignoring UTF-8 collation on proxy_kv.k when the server
+	// has en_US.utf8 / en_US.UTF-8 installed, reproducing Aiven's en_US.UTF-8
+	// database default even if the test database was initialised with C locale.
+	var collName string
+	_ = store.db.QueryRowContext(ctx, `SELECT collname FROM pg_collation WHERE collname IN ('en_US.utf8', 'en_US.UTF-8') ORDER BY collname LIMIT 1`).Scan(&collName)
+	if collName != "" {
+		if _, err := store.db.ExecContext(ctx, `ALTER TABLE proxy_kv ALTER COLUMN k TYPE TEXT COLLATE "`+collName+`"`); err != nil {
+			t.Fatalf("alter proxy_kv.k collation to %q error = %v", collName, err)
+		}
+	}
+
+	wantNames := []string{"0test", "a-b", "abc", "my_node"}
+	for _, name := range wantNames {
+		if err := store.SaveNode(ctx, "admin", Node{Name: name, Target: "https://" + name + ".example.com"}); err != nil {
+			t.Fatalf("SaveNode(%q) error = %v", name, err)
+		}
+	}
+	for _, uid := range []string{"adminX2", "adminextra"} {
+		if err := store.SaveNode(ctx, uid, Node{Name: "decoy", Target: "https://decoy.example.com"}); err != nil {
+			t.Fatalf("SaveNode(decoy %q) error = %v", uid, err)
+		}
+	}
+	for _, uid := range []string{"中文用户", "admin_2", "admin%"} {
+		if err := store.SaveNode(ctx, uid, Node{Name: "only", Target: "https://example.com"}); err != nil {
+			t.Fatalf("SaveNode(%q) error = %v", uid, err)
+		}
+	}
+
+	got, err := store.ListNodesSnapshot(ctx, "admin")
+	if err != nil {
+		t.Fatalf("ListNodesSnapshot(admin) error = %v", err)
+	}
+	if len(got) != len(wantNames) {
+		t.Fatalf("ListNodesSnapshot(admin) len = %d, want %d (%+v)", len(got), len(wantNames), got)
+	}
+	for i, want := range wantNames {
+		if got[i].Name != want {
+			t.Fatalf("ListNodesSnapshot(admin)[%d].Name = %q, want %q", i, got[i].Name, want)
+		}
+	}
+
+	for _, uid := range []string{"中文用户", "admin_2", "admin%"} {
+		nodes, err := store.ListNodesSnapshot(ctx, uid)
+		if err != nil || len(nodes) != 1 || nodes[0].Name != "only" {
+			t.Fatalf("ListNodesSnapshot(%q) = %+v, %v; want [only], nil", uid, nodes, err)
+		}
+	}
+}

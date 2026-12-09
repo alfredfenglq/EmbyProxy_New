@@ -83,8 +83,9 @@ func convertQuery(pg bool, query string) string {
 // instead of touching Store.db directly, so a query written once works on
 // both SQLite and PostgreSQL.
 type dialectDB struct {
-	db *sql.DB
-	pg bool
+	db        *sql.DB
+	pg        bool
+	queryHook func(query string)
 }
 
 func (d *dialectDB) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
@@ -92,11 +93,19 @@ func (d *dialectDB) ExecContext(ctx context.Context, query string, args ...any) 
 }
 
 func (d *dialectDB) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
-	return d.db.QueryContext(ctx, convertQuery(d.pg, query), args...)
+	q := convertQuery(d.pg, query)
+	if d.queryHook != nil {
+		d.queryHook(q)
+	}
+	return d.db.QueryContext(ctx, q, args...)
 }
 
 func (d *dialectDB) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
-	return d.db.QueryRowContext(ctx, convertQuery(d.pg, query), args...)
+	q := convertQuery(d.pg, query)
+	if d.queryHook != nil {
+		d.queryHook(q)
+	}
+	return d.db.QueryRowContext(ctx, q, args...)
 }
 
 func (d *dialectDB) BeginTx(ctx context.Context, opts *sql.TxOptions) (*dialectTx, error) {

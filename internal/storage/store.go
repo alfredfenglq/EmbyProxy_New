@@ -34,6 +34,8 @@ type Store struct {
 	tgConfigCache     tgConfigCacheEntry
 	tgConfigGen       uint64
 	nodeCacheGen      uint64
+	cacheFlights      flightGroup
+	queryHook         func(query string)
 	playbackMu        sync.RWMutex
 	playbackClosed    bool
 	playbackQueue     chan PlaybackInput
@@ -210,7 +212,7 @@ func (s *Store) IsPG() bool {
 // dbx returns the dialect-aware executor for this store. All SQL in this
 // package must go through it instead of s.db directly.
 func (s *Store) dbx() *dialectDB {
-	return &dialectDB{db: s.db, pg: s.pg}
+	return &dialectDB{db: s.db, pg: s.pg, queryHook: s.queryHook}
 }
 
 func (s *Store) Close() error {
@@ -714,6 +716,11 @@ func (kv *KV) List(ctx context.Context, prefix string, cursor, limit int) (ListR
 	return ListResult{Keys: keys, ListComplete: complete, Cursor: cursor + limit}, nil
 }
 
+type nodeLookupResult struct {
+	node  Node
+	found bool
+}
+
 func (s *Store) GetNode(ctx context.Context, uid, name string) (*Node, error) {
 	name = strings.ToLower(strings.TrimSpace(name))
 	cacheKey := uid + ":" + name
@@ -723,21 +730,37 @@ func (s *Store) GetNode(ctx context.Context, uid, name string) (*Node, error) {
 	if s.getNegativeNodeCache(cacheKey) {
 		return nil, nil
 	}
-	nodeCacheGen := s.nodeCacheGeneration()
-	packed, ok, err := s.KV().Get(ctx, "u:"+uid+":node:"+name)
-	if err != nil {
+	res, err := doFlight(&s.cacheFlights, ctx, "node:"+cacheKey, func(dbCtx context.Context) (nodeLookupResult, error) {
+		if node, ok := s.getNodeCache(cacheKey); ok {
+			if node == nil {
+				return nodeLookupResult{}, nil
+			}
+			return nodeLookupResult{node: *node, found: true}, nil
+		}
+		if s.getNegativeNodeCache(cacheKey) {
+			return nodeLookupResult{}, nil
+		}
+		nodeCacheGen := s.nodeCacheGeneration()
+		packed, ok, err := s.KV().Get(dbCtx, "u:"+uid+":node:"+name)
+		if err != nil {
+			return nodeLookupResult{}, err
+		}
+		if !ok {
+			s.setNegativeNodeCacheIfGeneration(cacheKey, nodeCacheTTL, nodeCacheGen)
+			return nodeLookupResult{}, nil
+		}
+		node, valid := UnpackNode(name, packed)
+		if !valid {
+			s.setNegativeNodeCacheIfGeneration(cacheKey, nodeCacheTTL, nodeCacheGen)
+			return nodeLookupResult{}, nil
+		}
+		s.setNodeCacheIfGeneration(cacheKey, &node, nodeCacheTTL, nodeCacheGen)
+		return nodeLookupResult{node: node, found: true}, nil
+	})
+	if err != nil || !res.found {
 		return nil, err
 	}
-	if !ok {
-		s.setNegativeNodeCacheIfGeneration(cacheKey, nodeCacheTTL, nodeCacheGen)
-		return nil, nil
-	}
-	node, valid := UnpackNode(name, packed)
-	if !valid {
-		s.setNegativeNodeCacheIfGeneration(cacheKey, nodeCacheTTL, nodeCacheGen)
-		return nil, nil
-	}
-	s.setNodeCacheIfGeneration(cacheKey, &node, nodeCacheTTL, nodeCacheGen)
+	node := res.node
 	return &node, nil
 }
 
@@ -769,23 +792,33 @@ func (s *Store) CleanupNodeCache() {
 func (s *Store) ListNodes(ctx context.Context, uid string) ([]Node, error) {
 	cacheKey := "list:" + uid
 	if nodes, ok := s.getListCache(cacheKey); ok {
-		return cloneNodes(nodes), nil
+		return nodes, nil
 	}
-	prefix := "u:" + uid + ":node:"
-	entries, err := s.KV().ListPrefix(ctx, prefix, "u:"+uid+":node;")
+	res, err := doFlight(&s.cacheFlights, ctx, cacheKey, func(dbCtx context.Context) ([]Node, error) {
+		if nodes, ok := s.getListCache(cacheKey); ok {
+			return nodes, nil
+		}
+		gen := s.nodeCacheGeneration()
+		prefix := "u:" + uid + ":node:"
+		entries, err := s.KV().ListPrefix(dbCtx, prefix, "u:"+uid+":node;")
+		if err != nil {
+			return nil, err
+		}
+		nodes := make([]Node, 0, len(entries))
+		for key, packed := range entries {
+			name := strings.TrimPrefix(key, prefix)
+			if node, valid := UnpackNode(name, packed); valid {
+				nodes = append(nodes, node)
+			}
+		}
+		SortNodes(nodes)
+		s.setListCacheIfGeneration(cacheKey, nodes, s.effectiveCacheTTL(nodeCacheTTL), gen)
+		return nodes, nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	nodes := make([]Node, 0, len(entries))
-	for key, packed := range entries {
-		name := strings.TrimPrefix(key, prefix)
-		if node, valid := UnpackNode(name, packed); valid {
-			nodes = append(nodes, node)
-		}
-	}
-	SortNodes(nodes)
-	s.setListCache(cacheKey, cloneNodes(nodes), s.effectiveCacheTTL(nodeCacheTTL))
-	return nodes, nil
+	return cloneNodes(res), nil
 }
 
 func (s *Store) SaveNode(ctx context.Context, uid string, node Node) error {
@@ -841,30 +874,38 @@ func (s *Store) InvalidateNodeCache(uid, name string) {
 func (s *Store) GetHostIndex(ctx context.Context, uid string) (map[string]HostMatch, error) {
 	cacheKey := "hostidx:" + uid
 	if hit, ok := s.getHostIndexCache(cacheKey); ok {
-		return cloneHostIndex(hit), nil
+		return hit, nil
 	}
-	nodes, err := s.ListNodes(ctx, uid)
+	res, err := doFlight(&s.cacheFlights, ctx, cacheKey, func(dbCtx context.Context) (map[string]HostMatch, error) {
+		if hit, ok := s.getHostIndexCache(cacheKey); ok {
+			return hit, nil
+		}
+		gen := s.nodeCacheGeneration()
+		nodes, err := s.ListNodes(dbCtx, uid)
+		if err != nil {
+			return nil, err
+		}
+		out := map[string]HostMatch{}
+		for _, node := range nodes {
+			for _, target := range SplitTargets(node.Target) {
+				u, err := url.Parse(target)
+				if err == nil && u.Host != "" {
+					out[strings.ToLower(u.Host)] = HostMatch{Name: node.Name, Secret: node.Secret}
+				}
+			}
+		}
+		s.setHostIndexCacheIfGeneration(cacheKey, out, nodeCacheTTL, gen)
+		return out, nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	out := map[string]HostMatch{}
-	for _, node := range nodes {
-		for _, target := range SplitTargets(node.Target) {
-			u, err := url.Parse(target)
-			if err == nil && u.Host != "" {
-				out[strings.ToLower(u.Host)] = HostMatch{Name: node.Name, Secret: node.Secret}
-			}
-		}
-	}
-	s.setHostIndexCache(cacheKey, cloneHostIndex(out), nodeCacheTTL)
-	return out, nil
+	return cloneHostIndex(res), nil
 }
 
 func (s *Store) GetTGConfig(ctx context.Context) (TGConfig, error) {
-	var cfg TGConfig
 	s.mu.RLock()
 	entry := s.tgConfigCache
-	gen := s.tgConfigGen
 	s.mu.RUnlock()
 	if !entry.exp.IsZero() && time.Now().Before(entry.exp) {
 		if entry.ok {
@@ -873,25 +914,43 @@ func (s *Store) GetTGConfig(ctx context.Context) (TGConfig, error) {
 		return TGConfig{Enabled: false}, nil
 	}
 
-	value, ok, err := s.KV().Get(ctx, "tg:config")
-	if err != nil || !ok {
-		if err == nil {
-			s.setTGConfigCacheIfGen(gen, TGConfig{Enabled: false}, false, s.effectiveCacheTTL(systemConfigCacheTTL))
+	res, err := doFlight(&s.cacheFlights, ctx, "config:tg", func(dbCtx context.Context) (TGConfig, error) {
+		s.mu.RLock()
+		cached := s.tgConfigCache
+		gen := s.tgConfigGen
+		s.mu.RUnlock()
+		if !cached.exp.IsZero() && time.Now().Before(cached.exp) {
+			if cached.ok {
+				return cached.value, nil
+			}
+			return TGConfig{Enabled: false}, nil
 		}
+
+		value, ok, err := s.KV().Get(dbCtx, "tg:config")
+		if err != nil || !ok {
+			if err == nil {
+				s.setTGConfigCacheIfGen(gen, TGConfig{Enabled: false}, false, s.effectiveCacheTTL(systemConfigCacheTTL))
+			}
+			return TGConfig{Enabled: false}, err
+		}
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(value), &raw); err != nil {
+			return TGConfig{Enabled: false}, nil
+		}
+		var cfg TGConfig
+		if err := json.Unmarshal([]byte(value), &cfg); err != nil {
+			return TGConfig{Enabled: false}, nil
+		}
+		if _, ok := raw["reportEnabled"]; !ok && cfg.Enabled {
+			cfg.ReportEnabled = true
+		}
+		s.setTGConfigCacheIfGen(gen, cfg, true, s.effectiveCacheTTL(systemConfigCacheTTL))
+		return cfg, nil
+	})
+	if err != nil {
 		return TGConfig{Enabled: false}, err
 	}
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(value), &raw); err != nil {
-		return TGConfig{Enabled: false}, nil
-	}
-	if err := json.Unmarshal([]byte(value), &cfg); err != nil {
-		return TGConfig{Enabled: false}, nil
-	}
-	if _, ok := raw["reportEnabled"]; !ok && cfg.Enabled {
-		cfg.ReportEnabled = true
-	}
-	s.setTGConfigCacheIfGen(gen, cfg, true, s.effectiveCacheTTL(systemConfigCacheTTL))
-	return cfg, nil
+	return res, nil
 }
 
 func (s *Store) setTGConfigCacheIfGen(gen uint64, cfg TGConfig, ok bool, ttl time.Duration) {
@@ -917,7 +976,6 @@ func (s *Store) SaveTGConfig(ctx context.Context, cfg TGConfig) error {
 func (s *Store) GetSystemConfig(ctx context.Context, fallback SystemConfig) (SystemConfig, error) {
 	s.mu.RLock()
 	entry := s.sysConfigCache
-	gen := s.sysConfigGen
 	s.mu.RUnlock()
 	if !entry.exp.IsZero() && time.Now().Before(entry.exp) {
 		if entry.ok {
@@ -926,16 +984,33 @@ func (s *Store) GetSystemConfig(ctx context.Context, fallback SystemConfig) (Sys
 		return fallback, nil
 	}
 
-	cfg := fallback
-	ok, err := s.KV().GetJSON(ctx, "system:config", &cfg)
-	if err != nil || !ok {
-		if err == nil {
-			s.setSystemConfigCacheIfGen(gen, SystemConfig{}, false, s.effectiveCacheTTL(systemConfigCacheTTL))
+	res, err := doFlight(&s.cacheFlights, ctx, "config:system", func(dbCtx context.Context) (systemConfigCacheEntry, error) {
+		s.mu.RLock()
+		cached := s.sysConfigCache
+		gen := s.sysConfigGen
+		s.mu.RUnlock()
+		if !cached.exp.IsZero() && time.Now().Before(cached.exp) {
+			return cached, nil
 		}
+
+		cfg := fallback
+		ok, err := s.KV().GetJSON(dbCtx, "system:config", &cfg)
+		if err != nil || !ok {
+			if err == nil {
+				s.setSystemConfigCacheIfGen(gen, SystemConfig{}, false, s.effectiveCacheTTL(systemConfigCacheTTL))
+			}
+			return systemConfigCacheEntry{ok: false}, err
+		}
+		s.setSystemConfigCacheIfGen(gen, cfg, true, s.effectiveCacheTTL(systemConfigCacheTTL))
+		return systemConfigCacheEntry{value: cfg, ok: true}, nil
+	})
+	if err != nil {
 		return fallback, err
 	}
-	s.setSystemConfigCacheIfGen(gen, cfg, true, s.effectiveCacheTTL(systemConfigCacheTTL))
-	return cfg, nil
+	if res.ok {
+		return res.value, nil
+	}
+	return fallback, nil
 }
 
 func (s *Store) SaveSystemConfig(ctx context.Context, cfg SystemConfig) error {
@@ -1081,9 +1156,12 @@ func (s *Store) getListCache(key string) ([]Node, bool) {
 	return cloneNodes(entry.value), true
 }
 
-func (s *Store) setListCache(key string, value []Node, ttl time.Duration) {
+func (s *Store) setListCacheIfGeneration(key string, value []Node, ttl time.Duration, generation uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.nodeCacheGen != generation {
+		return
+	}
 	s.nodeListCache[key] = cacheEntry[[]Node]{value: cloneNodes(value), exp: time.Now().Add(ttl)}
 }
 
@@ -1102,9 +1180,12 @@ func (s *Store) getHostIndexCache(key string) (map[string]HostMatch, bool) {
 	return cloneHostIndex(entry.value), true
 }
 
-func (s *Store) setHostIndexCache(key string, value map[string]HostMatch, ttl time.Duration) {
+func (s *Store) setHostIndexCacheIfGeneration(key string, value map[string]HostMatch, ttl time.Duration, generation uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.nodeCacheGen != generation {
+		return
+	}
 	s.hostIndexCache[key] = cacheEntry[map[string]HostMatch]{value: cloneHostIndex(value), exp: time.Now().Add(ttl)}
 }
 

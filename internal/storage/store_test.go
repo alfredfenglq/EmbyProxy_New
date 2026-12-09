@@ -2,9 +2,15 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
+	"runtime"
 	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestAdmin2FAConfigCRUDAndCorruption(t *testing.T) {
@@ -268,4 +274,359 @@ func TestTGConfigKeepsExplicitReportDisabled(t *testing.T) {
 	if got.ReportEnabled {
 		t.Fatalf("ReportEnabled = true, want false")
 	}
+}
+
+func waitFlightWaiters(t *testing.T, s *Store, key string, want int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for s.cacheFlights.waiters(key) < want {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %d waiters on flight %q (got %d)", want, key, s.cacheFlights.waiters(key))
+		}
+		runtime.Gosched()
+	}
+}
+
+func TestGetNodeSingleflightCoalescesConcurrentMisses(t *testing.T) {
+	ctx := context.Background()
+	store, err := New(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	t.Cleanup(func() {
+		_ = store.Close()
+	})
+
+	if err := store.SaveNode(ctx, "admin", Node{Name: "alpha", Target: "https://upstream.example"}); err != nil {
+		t.Fatalf("SaveNode() error = %v", err)
+	}
+
+	var queries atomic.Int32
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	store.queryHook = func(q string) {
+		if !strings.Contains(q, "FROM proxy_kv") {
+			return
+		}
+		queries.Add(1)
+		once.Do(func() { close(entered) })
+		<-release
+	}
+
+	const workers = 12
+	results := make([]*Node, workers)
+	errs := make([]error, workers)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		idx := i
+		go func() {
+			defer wg.Done()
+			node, err := store.GetNode(ctx, "admin", "alpha")
+			if node != nil {
+				node.LastPlayAt = int64(idx + 1)
+			}
+			results[idx] = node
+			errs[idx] = err
+		}()
+	}
+
+	<-entered
+	waitFlightWaiters(t, store, "node:admin:alpha", workers-1)
+	close(release)
+	wg.Wait()
+	store.queryHook = nil
+
+	if got := queries.Load(); got != 1 {
+		t.Fatalf("concurrent GetNode() DB queries = %d, want 1", got)
+	}
+	for i := 0; i < workers; i++ {
+		if errs[i] != nil {
+			t.Fatalf("worker %d GetNode() error = %v", i, errs[i])
+		}
+		if results[i] == nil || results[i].Target != "https://upstream.example" {
+			t.Fatalf("worker %d GetNode() = %+v, want Target https://upstream.example", i, results[i])
+		}
+		if results[i].LastPlayAt != int64(i+1) {
+			t.Fatalf("worker %d LastPlayAt = %d, want %d", i, results[i].LastPlayAt, i+1)
+		}
+		for j := i + 1; j < workers; j++ {
+			if results[i] == results[j] {
+				t.Fatalf("workers %d and %d received identical *Node pointer", i, j)
+			}
+		}
+	}
+}
+
+func TestSingleflightCallerCancelDoesNotFailPeerWaiter(t *testing.T) {
+	ctx := context.Background()
+	store, err := New(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	t.Cleanup(func() {
+		_ = store.Close()
+	})
+
+	if err := store.SaveNode(ctx, "admin", Node{Name: "beta", Target: "https://beta.example"}); err != nil {
+		t.Fatalf("SaveNode() error = %v", err)
+	}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	store.queryHook = func(q string) {
+		if !strings.Contains(q, "FROM proxy_kv") {
+			return
+		}
+		once.Do(func() { close(entered) })
+		<-release
+	}
+
+	ctx1, cancel1 := context.WithCancel(ctx)
+	defer cancel1()
+	done1 := make(chan error, 1)
+	go func() {
+		_, err := store.GetNode(ctx1, "admin", "beta")
+		done1 <- err
+	}()
+
+	<-entered
+
+	type peerResult struct {
+		node *Node
+		err  error
+	}
+	done2 := make(chan peerResult, 1)
+	go func() {
+		node, err := store.GetNode(ctx, "admin", "beta")
+		done2 <- peerResult{node: node, err: err}
+	}()
+
+	waitFlightWaiters(t, store, "node:admin:beta", 1)
+	cancel1()
+
+	select {
+	case err := <-done1:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled initiator error = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for canceled initiator to return")
+	}
+
+	close(release)
+	peer := <-done2
+	store.queryHook = nil
+
+	if peer.err != nil || peer.node == nil || peer.node.Target != "https://beta.example" {
+		t.Fatalf("peer waiter GetNode() = %+v, %v; want https://beta.example, nil", peer.node, peer.err)
+	}
+}
+
+func TestCacheLoadersSingleflightAndCloneIsolation(t *testing.T) {
+	ctx := context.Background()
+	store, err := New(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	t.Cleanup(func() {
+		_ = store.Close()
+	})
+
+	if err := store.SaveNode(ctx, "admin", Node{Name: "alpha", Target: "https://media.example.com:8443"}); err != nil {
+		t.Fatalf("SaveNode() error = %v", err)
+	}
+	sysCfg := DefaultSystemConfig()
+	sysCfg.LogLevel = "debug"
+	if err := store.SaveSystemConfig(ctx, sysCfg); err != nil {
+		t.Fatalf("SaveSystemConfig() error = %v", err)
+	}
+	if err := store.SaveTGConfig(ctx, TGConfig{Enabled: true, Token: "tok", Chat: "chat"}); err != nil {
+		t.Fatalf("SaveTGConfig() error = %v", err)
+	}
+
+	const workers = 8
+
+	t.Run("ListNodes", func(t *testing.T) {
+		store.InvalidateNodeCache("admin", "alpha")
+		var queries atomic.Int32
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		store.queryHook = func(q string) {
+			if !strings.Contains(q, "FROM proxy_kv") {
+				return
+			}
+			queries.Add(1)
+			once.Do(func() { close(entered) })
+			<-release
+		}
+		defer func() { store.queryHook = nil }()
+
+		lists := make([][]Node, workers)
+		errs := make([]error, workers)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for i := 0; i < workers; i++ {
+			idx := i
+			go func() {
+				defer wg.Done()
+				nodes, err := store.ListNodes(ctx, "admin")
+				if len(nodes) > 0 {
+					nodes[0].LastPlayAt = int64(idx + 1)
+				}
+				lists[idx] = nodes
+				errs[idx] = err
+			}()
+		}
+		<-entered
+		waitFlightWaiters(t, store, "list:admin", workers-1)
+		close(release)
+		wg.Wait()
+
+		if got := queries.Load(); got != 1 {
+			t.Fatalf("ListNodes() DB queries = %d, want 1", got)
+		}
+		for i := 0; i < workers; i++ {
+			if errs[i] != nil || len(lists[i]) != 1 || lists[i][0].LastPlayAt != int64(i+1) {
+				t.Fatalf("worker %d ListNodes() = %+v, %v", i, lists[i], errs[i])
+			}
+		}
+	})
+
+	t.Run("GetHostIndex", func(t *testing.T) {
+		store.InvalidateNodeCache("admin", "alpha")
+		var queries atomic.Int32
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		store.queryHook = func(q string) {
+			if !strings.Contains(q, "FROM proxy_kv") {
+				return
+			}
+			queries.Add(1)
+			once.Do(func() { close(entered) })
+			<-release
+		}
+		defer func() { store.queryHook = nil }()
+
+		maps := make([]map[string]HostMatch, workers)
+		errs := make([]error, workers)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for i := 0; i < workers; i++ {
+			idx := i
+			go func() {
+				defer wg.Done()
+				hosts, err := store.GetHostIndex(ctx, "admin")
+				if hosts != nil {
+					hosts["local-"+strconv.Itoa(idx)] = HostMatch{Name: "local"}
+				}
+				maps[idx] = hosts
+				errs[idx] = err
+			}()
+		}
+		<-entered
+		waitFlightWaiters(t, store, "hostidx:admin", workers-1)
+		close(release)
+		wg.Wait()
+
+		if got := queries.Load(); got != 1 {
+			t.Fatalf("GetHostIndex() DB queries = %d, want 1", got)
+		}
+		for i := 0; i < workers; i++ {
+			if errs[i] != nil || len(maps[i]) != 2 || maps[i]["media.example.com:8443"].Name != "alpha" {
+				t.Fatalf("worker %d GetHostIndex() = %+v, %v", i, maps[i], errs[i])
+			}
+		}
+	})
+
+	t.Run("GetSystemConfig", func(t *testing.T) {
+		store.invalidateSystemConfigCache()
+		var queries atomic.Int32
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		store.queryHook = func(q string) {
+			if !strings.Contains(q, "FROM proxy_kv") {
+				return
+			}
+			queries.Add(1)
+			once.Do(func() { close(entered) })
+			<-release
+		}
+		defer func() { store.queryHook = nil }()
+
+		cfgs := make([]SystemConfig, workers)
+		errs := make([]error, workers)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for i := 0; i < workers; i++ {
+			idx := i
+			go func() {
+				defer wg.Done()
+				cfgs[idx], errs[idx] = store.GetSystemConfig(ctx, DefaultSystemConfig())
+			}()
+		}
+		<-entered
+		waitFlightWaiters(t, store, "config:system", workers-1)
+		close(release)
+		wg.Wait()
+
+		if got := queries.Load(); got != 1 {
+			t.Fatalf("GetSystemConfig() DB queries = %d, want 1", got)
+		}
+		for i := 0; i < workers; i++ {
+			if errs[i] != nil || cfgs[i].LogLevel != "debug" {
+				t.Fatalf("worker %d GetSystemConfig() = %+v, %v", i, cfgs[i], errs[i])
+			}
+		}
+	})
+
+	t.Run("GetTGConfig", func(t *testing.T) {
+		store.mu.Lock()
+		store.tgConfigCache = tgConfigCacheEntry{}
+		store.mu.Unlock()
+
+		var queries atomic.Int32
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		store.queryHook = func(q string) {
+			if !strings.Contains(q, "FROM proxy_kv") {
+				return
+			}
+			queries.Add(1)
+			once.Do(func() { close(entered) })
+			<-release
+		}
+		defer func() { store.queryHook = nil }()
+
+		cfgs := make([]TGConfig, workers)
+		errs := make([]error, workers)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for i := 0; i < workers; i++ {
+			idx := i
+			go func() {
+				defer wg.Done()
+				cfgs[idx], errs[idx] = store.GetTGConfig(ctx)
+			}()
+		}
+		<-entered
+		waitFlightWaiters(t, store, "config:tg", workers-1)
+		close(release)
+		wg.Wait()
+
+		if got := queries.Load(); got != 1 {
+			t.Fatalf("GetTGConfig() DB queries = %d, want 1", got)
+		}
+		for i := 0; i < workers; i++ {
+			if errs[i] != nil || !cfgs[i].Enabled || cfgs[i].Token != "tok" {
+				t.Fatalf("worker %d GetTGConfig() = %+v, %v", i, cfgs[i], errs[i])
+			}
+		}
+	})
 }

@@ -39,6 +39,11 @@ func TestListNodesSnapshotRejectsCorruptionDespiteCachedList(t *testing.T) {
 	if nodes, err := s.ListNodesSnapshot(ctx, "admin"); err != nil || len(nodes) != 1 || nodes[0].Name != "healthy" {
 		t.Fatalf("valid snapshot = %v, %v", nodes, err)
 	}
+	for _, uid := range []string{"adminX2", "adminextra"} {
+		if err := s.SaveNode(ctx, uid, Node{Name: "decoy", Target: "https://decoy.example.com"}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for _, uid := range []string{"中文用户", "admin_2", "admin%"} {
 		if err := s.SaveNode(ctx, uid, Node{Name: "healthy", Target: "https://example.com"}); err != nil {
 			t.Fatal(err)
@@ -46,6 +51,17 @@ func TestListNodesSnapshotRejectsCorruptionDespiteCachedList(t *testing.T) {
 		if nodes, err := s.ListNodesSnapshot(ctx, uid); err != nil || len(nodes) != 1 || nodes[0].Name != "healthy" {
 			t.Fatalf("snapshot for %q = %v, %v", uid, nodes, err)
 		}
+	}
+}
+
+func TestListNodesSnapshotQueryUsesByteOrderOnPostgres(t *testing.T) {
+	wantSQLite := `SELECT k, v FROM proxy_kv WHERE k >= ? AND k < ?`
+	if got := convertQuery(false, listNodesSnapshotQuery(false)); got != wantSQLite {
+		t.Fatalf("SQLite snapshot query = %q, want %q", got, wantSQLite)
+	}
+	wantPG := `SELECT k, v FROM proxy_kv WHERE k COLLATE "C" >= $1 AND k COLLATE "C" < $2`
+	if got := convertQuery(true, listNodesSnapshotQuery(true)); got != wantPG {
+		t.Fatalf("PostgreSQL snapshot query = %q, want %q", got, wantPG)
 	}
 }
 
